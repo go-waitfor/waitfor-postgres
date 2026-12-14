@@ -2,92 +2,90 @@ package postgres_test
 
 import (
 	"context"
-	"github.com/go-waitfor/waitfor"
-	"github.com/go-waitfor/waitfor-postgres"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"net"
 	"net/url"
+	"os"
 	"testing"
 	"time"
+
+	"github.com/go-waitfor/waitfor-postgres/v2"
+	"github.com/go-waitfor/waitfor/v2"
+	"github.com/lib/pq"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUse(t *testing.T) {
-	w := waitfor.New(postgres.Use())
+	runner, err := waitfor.New(postgres.Use())
+	require.NoError(t, err)
+	require.Equal(t, []string{"postgres", "postgresql"}, runner.Resources().List())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	for _, scheme := range []string{"postgres", "postgresql"} {
+		t.Run(scheme, func(t *testing.T) {
+			// An out-of-range port exercises URL parsing without dialing a server.
+			location := scheme + "://usr:secret@127.0.0.1:65536/db?sslmode=disable"
+			results, err := runner.Check(t.Context(), []string{location}, waitfor.WithAttempts(1))
+			require.ErrorIs(t, err, waitfor.ErrWait)
+			require.Len(t, results, 1)
+			require.Equal(t, 1, results[0].Attempts)
+			var addrErr *net.AddrError
+			require.ErrorAs(t, err, &addrErr)
+			require.NotContains(t, err.Error(), "secret")
+			require.NotContains(t, err.Error(), "sslmode")
+		})
+	}
+}
+
+func TestMalformedURL(t *testing.T) {
+	runner, err := waitfor.New(postgres.Use())
+	require.NoError(t, err)
+
+	results, err := runner.Check(t.Context(), []string{"postgres://localhost:bad/db"})
+	require.ErrorIs(t, err, waitfor.ErrWait)
+	require.Len(t, results, 1)
+	require.Zero(t, results[0].Attempts)
+}
+
+func TestNewNilURL(t *testing.T) {
+	resource, err := postgres.New(nil)
+	require.ErrorIs(t, err, waitfor.ErrInvalidArgument)
+	require.Nil(t, resource)
+}
+
+func TestCanceled(t *testing.T) {
+	u, err := url.Parse("postgres://localhost:5432/testdb")
+	require.NoError(t, err)
+	resource, err := postgres.New(u)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, resource.Test(ctx), context.Canceled)
+}
+
+func TestPostgresIntegration(t *testing.T) {
+	location := os.Getenv("WAITFOR_POSTGRES_TEST_URL")
+	if location == "" {
+		t.Skip("set WAITFOR_POSTGRES_TEST_URL to run against PostgreSQL")
+	}
+	u, err := url.Parse(location)
+	if err != nil {
+		t.Fatal("invalid WAITFOR_POSTGRES_TEST_URL")
+	}
+	runner, err := waitfor.New(postgres.Use())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	err := w.Test(ctx, []string{"postgres://usr:pass@localhost/my-db"})
+	for _, scheme := range []string{"postgres", "postgresql"} {
+		u.Scheme = scheme
+		if err := runner.Test(ctx, []string{u.String()}, waitfor.WithAttempts(1)); err != nil {
+			t.Fatalf("%s ping failed: %v", scheme, err)
+		}
+	}
 
-	assert.Error(t, err)
-}
-
-func TestNew(t *testing.T) {
-	t.Run("with valid URL", func(t *testing.T) {
-		u, err := url.Parse("postgres://localhost:5432/testdb")
-		require.NoError(t, err)
-
-		resource, err := postgres.New(u)
-		assert.NoError(t, err)
-		assert.NotNil(t, resource)
-	})
-
-	t.Run("with nil URL", func(t *testing.T) {
-		resource, err := postgres.New(nil)
-		assert.Error(t, err)
-		assert.Nil(t, resource)
-		assert.Contains(t, err.Error(), "url")
-		assert.Contains(t, err.Error(), "invalid argument")
-	})
-}
-
-func TestPostgres_Test(t *testing.T) {
-	t.Run("with invalid postgres URL", func(t *testing.T) {
-		u, err := url.Parse("postgres://nonexistent:5432/testdb")
-		require.NoError(t, err)
-
-		resource, err := postgres.New(u)
-		require.NoError(t, err)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		defer cancel()
-
-		err = resource.Test(ctx)
-		assert.Error(t, err)
-	})
-
-	t.Run("with URL that causes connection failure", func(t *testing.T) {
-		// Use a valid URL format but with invalid host
-		u, err := url.Parse("postgres://user:password@invalid-host:5432/database")
-		require.NoError(t, err)
-
-		resource, err := postgres.New(u)
-		require.NoError(t, err)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		defer cancel()
-
-		err = resource.Test(ctx)
-		assert.Error(t, err)
-	})
-
-	t.Run("with postgresql scheme (alternate scheme bug test)", func(t *testing.T) {
-		// This tests a potential bug where using 'postgresql://' scheme
-		// instead of 'postgres://' could cause sql.Open to fail
-		u, err := url.Parse("postgresql://user:password@localhost:5432/database")
-		require.NoError(t, err)
-
-		resource, err := postgres.New(u)
-		require.NoError(t, err)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		defer cancel()
-
-		// This should work (or at least fail with connection error, not driver error)
-		err = resource.Test(ctx)
-		// We expect a connection error, not a driver registration error
-		assert.Error(t, err)
-		// The error should not be about unknown driver
-		assert.NotContains(t, err.Error(), "unknown driver")
-	})
+	u.Path = "/waitfor_missing_database"
+	err = runner.Test(ctx, []string{u.String()}, waitfor.WithAttempts(1))
+	var dbErr *pq.Error
+	require.ErrorAs(t, err, &dbErr)
+	require.Equal(t, pq.ErrorCode("3D000"), dbErr.Code) // invalid_catalog_name
 }
